@@ -81,6 +81,16 @@ jobs:
           if n < 50:
               sys.exit(f"maar {n} auto's, niet publiceren")
           EOF
+      - name: Meta-catalogus (beschikbare personenauto's)
+        id: meta
+        continue-on-error: true # de Google-feed moet altijd door
+        run: |
+          rm -rf meta-vorig && if [ -d site/meta ]; then cp -r site/meta meta-vorig; fi
+          if ! (python -m src.meta && python -m src.controle_meta); then
+            # afgekeurd: de vorige goede catalogus blijft staan
+            rm -rf site/meta && if [ -d meta-vorig ]; then mv meta-vorig site/meta; fi
+            exit 1
+          fi
       - name: Publiceren (gh-pages, één commit)
         run: |
           cd site
@@ -91,3 +101,8 @@ jobs:
           git add -A
           git commit -qm "feed $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
+      - name: Meta-catalogus mislukt melden
+        if: steps.meta.outcome == 'failure'
+        run: |
+          echo "De Google-feed is gepubliceerd, de Meta-catalogus niet bijgewerkt. Zie de stap hierboven."
+          exit 1
