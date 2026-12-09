@@ -90,7 +90,7 @@ def lijst(c: httpx.Client) -> tuple[dict[str, dict], str, int]:
     autos: dict[str, dict] = {}
     n, laatste, score, reviews = 1, 1, "", 0
     while n <= laatste:
-        p = re.sub(r"\s+", " ", get(c, LISTING_URL + ("" if n == 1 else f"?_paged={n}")).text)
+        p = re.sub(r"\s+", " ", get(c, LISTING_URL + ("" if n == 1 else f"&_paged={n}")).text)
         if n == 1:
             laatste = max([int(x) for x in re.findall(r"_paged=(\d+)", p)] or [1])
             m = re.search(r"(\d)[.,](\d) / 5[.,]0 (\d+) beoordeeld", tekst_van(re.sub(r"<(script|style).*?</\1>", " ", p)))

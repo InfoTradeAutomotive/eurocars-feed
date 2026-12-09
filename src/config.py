@@ -2,7 +2,8 @@ import os
 from pathlib import Path
 
 BASE_URL = "https://www.eurocars.nl"
-LISTING_URL = f"{BASE_URL}/personenautos/"
+# vaste sortering: zonder sortering bladert de site instabiel (9-12: 13 van 568 dubbel, dus 13 gemist)
+LISTING_URL = f"{BASE_URL}/personenautos/?_buy_passenger_sorting=nieuwste_eerst"
 UPLOADS = f"{BASE_URL}/app/uploads/sites/6/hexon"
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://infotradeautomotive.github.io/eurocars-feed")
 

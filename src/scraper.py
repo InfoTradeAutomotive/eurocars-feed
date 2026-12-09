@@ -94,7 +94,7 @@ async def discover(client: httpx.AsyncClient) -> dict[str, tuple[str, str]]:
     collect(first)
     for n in range(2, last + 1):
         await asyncio.sleep(HTTP_DELAY)
-        collect(await _get(client, f"{LISTING_URL}?_paged={n}"))
+        collect(await _get(client, f"{LISTING_URL}&_paged={n}"))
     log.info("lijst: %d pagina's, %d auto's", last, len(found))
     return found
 
