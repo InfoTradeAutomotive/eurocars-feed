@@ -1,9 +1,9 @@
-"""Meta-catalogus voor Eurocars: alleen beschikbare personenauto's, met eigen 1:1-beeld per auto.
+"""Meta-catalogus voor Eurocars: alleen beschikbare personenauto's, met per auto een staand en een vierkant beeld.
 
-Draait na src.main en gebruikt diens schone foto's (img/) en feed.xml (brandstof).
+Draait na src.main en gebruikt diens feed.xml (brandstof).
+De beelden tonen foto 1 zoals Eurocars hem plaatst, met hun opdruk en altijd helemaal in beeld (niets bijgesneden).
 "Wordt verwacht" staat nergens in de HTML, alleen in foto 1: als sticker linksboven of als zwarte plaat.
-Daarom wordt per auto de ORIGINELE foto bekeken (in de schone foto is de sticker weg).
-Ontwerp: FigCraft "eurocars-catalogus-C3" (1080 x 1080).
+Beelden: 4:5 (1080 x 1350) voor de tijdlijn, via de tag ASPECT_RATIO_4_5_PREFERRED; 1:1 als standaardbeeld.
 
 Gebruik: python -m src.meta   -> DATA_DIR/meta/feed.csv, beeld/*.jpg, status.json
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import html
+import io
 import json
 import re
 import sys
@@ -25,13 +26,13 @@ import cv2
 import httpx
 import numpy as np
 import uharfbuzz as hb
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 
-from .config import ASSETS, DATA_DIR, FEED_PATH, HTTP_DELAY, HTTP_TIMEOUT, IMG_DIR, LISTING_URL, PUBLIC_BASE_URL, USER_AGENT
+from .config import ASSETS, DATA_DIR, FEED_PATH, HTTP_DELAY, HTTP_TIMEOUT, LISTING_URL, PUBLIC_BASE_URL, USER_AGENT
 from .feed import engine
 from .scraper import parse_detail
 
-ONTWERP = "C3.3"  # ophogen bij een wijziging in het ontwerp: dan krijgen alle beelden een nieuwe naam
+ONTWERP = "D5"  # ophogen bij een wijziging in het ontwerp: dan krijgen alle beelden een nieuwe naam
 MIN_DEEL = 0.95  # minder dan dit deel van de beschikbare auto's: niet publiceren
 HANDEL = re.compile(r"bestemd voor (?:de )?(?:handel|opkopers|export)", re.I)  # zonder garantie, voor handelaren: niet adverteren
 DREMPEL = 0.7  # herkenning "wordt verwacht": raak is 0,97 of hoger, de rest hooguit 0,5 (8-12-2026)
@@ -111,6 +112,9 @@ def lijst(c: httpx.Client) -> tuple[dict[str, dict], str, int]:
 
 STICKER = cv2.imread(str(A / "verwacht-sticker.png"), cv2.IMREAD_GRAYSCALE)
 PLAAT = cv2.imread(str(A / "verwacht-plaat.png"), cv2.IMREAD_GRAYSCALE)
+LABEL = cv2.imread(str(A / "verwacht-label.png"), cv2.IMREAD_GRAYSCALE)  # wit label rechtsboven, sinds december 2026
+HOEK = cv2.imread(str(A / "verwacht-hoek.png"), cv2.IMREAD_GRAYSCALE)  # auto onder een hoes, tekst rechtsonder
+HOES = cv2.imread(str(A / "verwacht-hoes.png"), cv2.IMREAD_GRAYSCALE)  # dezelfde hoesfoto zonder tekst
 
 
 def verwacht(foto: bytes) -> tuple[bool, float]:
@@ -120,7 +124,20 @@ def verwacht(foto: bytes) -> tuple[bool, float]:
     im = cv2.resize(im, (504, 378), interpolation=cv2.INTER_AREA)
     s = float(cv2.matchTemplate(im[0:170, 0:220], STICKER, cv2.TM_CCOEFF_NORMED).max())
     p = float(cv2.matchTemplate(im[150:290, 70:440], PLAAT, cv2.TM_CCOEFF_NORMED).max())
-    return max(s, p) > DREMPEL, max(s, p)
+    b = float(cv2.matchTemplate(im[0:110, 280:504], LABEL, cv2.TM_CCOEFF_NORMED).max())
+    h = float(cv2.matchTemplate(im[335:378, 330:504], HOEK, cv2.TM_CCOEFF_NORMED).max())
+    # andere auto's lijken in vorm op de hoes (tot 0,82), de hoes zelf scoort 0,98 of hoger
+    hoes = float(cv2.matchTemplate(cv2.resize(im, (126, 94), interpolation=cv2.INTER_AREA), HOES, cv2.TM_CCOEFF_NORMED).max())
+    return max(s, p, b, h) > DREMPEL or hoes > 0.92, max(s, p, b, h)
+
+
+def opdruk_bovenin(foto: bytes) -> bool:
+    """Zwarte streep, los logo, schuin lint of oranje kader tegen de bovenrand: dat valt half weg tegen onze kop."""
+    im = cv2.resize(cv2.imdecode(np.frombuffer(foto, np.uint8), cv2.IMREAD_COLOR), (504, 378), interpolation=cv2.INTER_AREA)
+    rand = im[:14].astype(int)
+    zwart = (rand.max(2) < 60).mean(1).max()
+    oranje = ((rand[..., 2] > 200) & (rand[..., 0] < 90)).mean(1).max()
+    return bool(max(zwart, oranje) > 0.05)
 
 
 # ---------- beeld ----------
@@ -174,32 +191,76 @@ def duizend(n: int) -> str:
     return f"{n:,}".replace(",", ".")
 
 
-def beeld(foto: Image.Image, model: str, prijs: int, gegevens: list[str], score: str, reviews: str) -> Image.Image:
+def zonder_rand(foto: Image.Image) -> Image.Image:
+    """Foto 1 van Eurocars, ongewijzigd. Alleen bij foto's met witte opvulbalken boven en onder gaat er iets af:
+    daar is hun eigen onderbalk (openingstijden, adres, keurmerk) in de bron al half afgedekt, dus die gaat er heel af."""
+    foto = foto.convert("RGB")
+    # per rij het deel lichte pixels: door de jpeg is de rand van de balk niet overal zuiver wit
+    wit = (np.asarray(foto).min(-1) > 222).mean(1) > 0.985
+    boven, onder = int(np.argmin(wit)), int(np.argmin(wit[::-1]))
+    if min(boven, onder) < foto.height * 0.02 or onder > foto.height * 0.15:
+        return foto
+    boven = min(boven, onder + round(foto.height * 0.015))  # een witte muur onder de balk telt niet mee
+    rand = round(foto.width * 0.028)
+    return foto.crop((rand, boven + 1, foto.width - rand, round(foto.height * 0.83)))
+
+
+def op_breedte(foto: Image.Image, breed: int) -> Image.Image:
+    f = zonder_rand(foto)
+    return f.resize((breed, round(f.height * breed / f.width)), Image.LANCZOS)
+
+
+def vierkant(foto: Image.Image) -> Image.Image:
+    """1:1: de hele foto, met wit erboven en eronder."""
+    f = op_breedte(foto, 1080)
+    im = Image.new("RGB", (1080, 1080), WIT)
+    im.paste(f, (0, (1080 - f.height) // 2))
+    return im
+
+
+def staand(foto: Image.Image, model: str, prijs: int, gegevens: list[str], score: str) -> Image.Image:
+    """4:5: logo en Google-score op wit, de hele foto, en een donker vlak dat in elke kaart op 950 begint."""
     S = 2  # dubbel tekenen en verkleinen: strakke letters
-    im = Image.new("RGB", (1080 * S, 1080 * S), WIT)
-    im.paste(ImageOps.fit(foto.convert("RGB"), (1080 * S, 772 * S), Image.LANCZOS, centering=(0.5, 0.55)), (0, 96 * S))
+    W, kop, vlak = 1080 * S, 140 * S, 950 * S
+    im = Image.new("RGB", (W, 1350 * S), WIT)
     d = ImageDraw.Draw(im)
-    d.polygon([(x * S, y * S) for x, y in ((776, 868), (1080, 868), (1080, 966), (720, 966))], fill=ORANJE)
-    d.rectangle((0, 966 * S, 1080 * S, 1080 * S), fill=BLAUW)
-    # bovenbalk: logo links, rechts één regel "G 4,8 1.200+ reviews", rechts gelijk met de prijs
-    vet, gewoon = letter(700, 30 * S), letter(500, 26 * S)
-    x_reviews = 1020 * S - breedte(f"{reviews} reviews", gewoon)
-    x_score = x_reviews - 14 * S - breedte(score, vet)
-    zet(d, f"{reviews} reviews", x_reviews, 57.6 * S, gewoon, GRIJS)
-    zet(d, score, x_score, 58.5 * S, vet, DONKER)
-    for bestand, x, y, b, h in (("logo.png", 60 * S, 27, 380, 380 * 282 / 2555), ("google-g.png", x_score - 44 * S, 32, 32, 32)):
-        p = Image.open(A / bestand).convert("RGBA").resize((round(b * S), round(h * S)), Image.LANCZOS)
-        im.paste(p, (round(x), y * S), p)
-    maat = 48.0
-    while breedte(model, letter(700, maat * S), -0.01) > 630 * S and maat > 30:
+
+    f = op_breedte(foto, W)
+    if f.height > vlak - kop:  # iets hoger dan 4:3: alleen muur aan de bovenkant eraf
+        f = f.crop((0, f.height - (vlak - kop), W, f.height))
+    top = vlak - f.height - kop
+    # eerste rij waar iets anders dan muur staat (auto of prijsblok): tot daar mag het wit in de foto overlopen
+    inhoud = int(np.argmax((np.asarray(f).min(-1) < 120).any(1)))
+    beeld = Image.new("RGB", (W, vlak - kop), WIT)
+    if top > 0:  # lagere foto: de kleur van de muur loopt door naar boven
+        muur = f.crop((0, 4, W, 24)).resize((24, 1), Image.BOX).resize((W, 1), Image.BICUBIC)
+        beeld.paste(muur.resize((W, top + 4)), (0, 0))
+        beeld.paste(f.crop((0, 4, W, f.height)), (0, top + 4))
+    else:
+        beeld.paste(f, (0, 0))
+    lengte = max(1, round((top + inhoud) * 0.95))
+    t = np.linspace(0, 1, lengte)
+    masker = np.full((beeld.height, W), 255, np.uint8)
+    masker[:lengte] = ((t * t * (3 - 2 * t)) * 255)[:, None]
+    im.paste(beeld, (0, kop), Image.fromarray(masker))
+    d.rectangle((0, vlak, W, 1350 * S), fill=BLAUW)
+
+    logo = Image.open(A / "logo.png").convert("RGBA")
+    logo = logo.resize((400 * S, round(400 * S * logo.height / logo.width)), Image.LANCZOS)
+    im.paste(logo, (60 * S, (kop - logo.height) // 2), logo)
+    tekst, vet = f"{score} op Google", letter(700, 32 * S)
+    zet(d, tekst, 1020 * S, 81 * S, vet, DONKER, rechts=True)
+    g = Image.open(A / "google-g.png").convert("RGBA").resize((36 * S, 36 * S), Image.LANCZOS)
+    im.paste(g, (round(1020 * S - breedte(tekst, vet)) - 50 * S, 52 * S), g)
+
+    maat = 60.0
+    while breedte(model, letter(700, maat * S), -0.01) > 960 * S and maat > 30:
         maat -= 1
-    zet(d, model, 60 * S, (934 - (48 - maat) * 0.36) * S, letter(700, maat * S), DONKER, -0.01)
-    zet(d, "€ " + duizend(prijs), 1020 * S, 933.2 * S, letter(700, 44 * S), WIT, -0.01, rechts=True)
-    zet(d, "   |   ".join(gegevens), 60 * S, 1033.7 * S, letter(500, 31 * S), WIT)
-    return im.resize((1080, 1080), Image.LANCZOS)
+    zet(d, model, 60 * S, 1056 * S, letter(700, maat * S), WIT, -0.01)
+    zet(d, "€ " + duizend(prijs), 60 * S, 1162 * S, letter(700, 88 * S), ORANJE, -0.02)
+    zet(d, "   |   ".join(gegevens), 60 * S, 1258 * S, letter(500, 34 * S), "#C9D1D9")
+    return im.resize((1080, 1350), Image.LANCZOS)
 
-
-# ---------- feed ----------
 
 def prijsklasse(p: int) -> str:
     vorig = 0
@@ -223,13 +284,12 @@ def main() -> int:
     rijen, niet, wacht, handel, scores, nieuw = [], {}, [], [], [], 0
     with httpx.Client(timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}, follow_redirects=True) as c:
         autos, score, n_reviews = lijst(c)
-        reviews = f"{duizend(n_reviews // 100 * 100)}+"  # op honderden: anders elke dag nieuwe beelden
         print(f"personenauto's op de site: {len(autos)}; Google {score} bij {n_reviews} reviews", flush=True)
         for i, v in autos.items():
             try:
                 detail, pagina = None, None
                 try:
-                    foto = get(c, v["foto"]).content
+                    foto = get(c, re.sub(r"-\d+x\d+(?=\.jpe?g$)", "", v["foto"])).content  # volle maat, niet de lijstfoto
                 except (httpx.HTTPError, TypeError):  # lijstfoto bestaat niet: foto 1 van de detailpagina
                     pagina = get(c, v["url"]).text
                     detail = parse_detail(i, v["url"], v["vestiging"], pagina, [])
@@ -242,13 +302,12 @@ def main() -> int:
                 if raak:
                     wacht.append(i)
                     continue
+                if opdruk_bovenin(foto):
+                    niet[i] = "opdruk tegen de bovenrand van foto 1"
+                    continue
                 pagina = pagina or get(c, v["url"]).text
                 if HANDEL.search(tekst_van(pagina)):
                     handel.append(i)
-                    continue
-                schoon = IMG_DIR / f"{i}.jpg"
-                if not schoon.exists():
-                    niet[i] = "geen schone foto"
                     continue
                 if i not in motor:  # staat niet in de Google-feed (bijvoorbeeld marge-auto's)
                     detail = detail or parse_detail(i, v["url"], v["vestiging"], pagina, [])
@@ -261,10 +320,12 @@ def main() -> int:
                     continue
                 model = naam(v["naam"])
                 gegevens = [v["jaar"], f"{duizend(v['km'])} km", brandstof, v["bak"]]
-                sleutel = "|".join((ONTWERP, model, str(v["prijs"]), *gegevens, score, reviews, hashlib.sha1(schoon.read_bytes()).hexdigest()))
-                bestand = f"{i}-{hashlib.sha1(sleutel.encode()).hexdigest()[:8]}.jpg"
-                if not (map_beeld / bestand).exists():
-                    beeld(Image.open(schoon), model, v["prijs"], gegevens, score, reviews).save(map_beeld / bestand, quality=86, optimize=True)
+                sleutel = "|".join((ONTWERP, model, str(v["prijs"]), *gegevens, score, hashlib.sha1(foto).hexdigest()))
+                naam_1 = f"{i}-{hashlib.sha1(sleutel.encode()).hexdigest()[:8]}"
+                if not all((map_beeld / f"{naam_1}{k}.jpg").exists() for k in ("", "-45")):
+                    bron = Image.open(io.BytesIO(foto))
+                    vierkant(bron).save(map_beeld / f"{naam_1}.jpg", quality=86, optimize=True)
+                    staand(bron, model, v["prijs"], gegevens, score).save(map_beeld / f"{naam_1}-45.jpg", quality=86, optimize=True)
                     nieuw += 1
             except Exception as e:  # noqa: BLE001
                 niet[i] = f"{type(e).__name__}: {e}"
@@ -276,7 +337,9 @@ def main() -> int:
                 "description": f"{model} {v['type']}. Bouwjaar {v['jaar']}, {duizend(v['km'])} km, {brandstof.lower()}, {v['bak'].lower()}. "
                                f"Te bekijken bij Eurocars in {v['vestiging']}.",
                 "availability": "in stock", "condition": "used", "price": f"{v['prijs']}.00 EUR",
-                "link": f"{v['url']}?{v['query']}", "image_link": f"{PUBLIC_BASE_URL}/meta/beeld/{bestand}",
+                "link": f"{v['url']}?{v['query']}", "image_link": f"{PUBLIC_BASE_URL}/meta/beeld/{naam_1}.jpg",
+                "image[0].url": f"{PUBLIC_BASE_URL}/meta/beeld/{naam_1}.jpg", "image[0].tag[0]": "vierkant",
+                "image[1].url": f"{PUBLIC_BASE_URL}/meta/beeld/{naam_1}-45.jpg", "image[1].tag[0]": "ASPECT_RATIO_4_5_PREFERRED",
                 "brand": v["naam"].split(" ")[0] if not v["naam"].startswith(("Land Rover", "Alfa Romeo", "Lynk & Co")) else
                          next(b for b in ("Land Rover", "Alfa Romeo", "Lynk & Co") if v["naam"].startswith(b)),
                 "google_product_category": "916", "product_type": "Occasion > Personenauto",
@@ -300,7 +363,7 @@ def main() -> int:
         w.writerows(sorted(rijen, key=lambda r: r["id"]))
     tmp.replace(pad)
     # beelden uit de vorige feed blijven één ronde staan: Meta kan ze nog ophalen
-    houden = oud | {r["image_link"].rsplit("/", 1)[1] for r in rijen}
+    houden = oud | {r[k].rsplit("/", 1)[1] for r in rijen for k in ("image_link", "image[1].url")}
     for p in map_beeld.glob("*.jpg"):
         if p.name not in houden:
             p.unlink()

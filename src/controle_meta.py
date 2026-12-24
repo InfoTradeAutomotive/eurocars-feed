@@ -28,8 +28,9 @@ for r in rijen:
         fouten.append(f"{r['id']}: prijs {r['price']}")
     if "&amp;" in r["title"] + r["link"]:
         fouten.append(f"{r['id']}: html in {r['title']}")
-    p = doel / "beeld" / r["image_link"].rsplit("/", 1)[1]
-    if not p.exists() or Image.open(p).size != (1080, 1080):
-        fouten.append(f"{r['id']}: beeld ontbreekt of verkeerde maat")
+    for veld, maat in (("image_link", (1080, 1080)), ("image[1].url", (1080, 1350))):
+        p = doel / "beeld" / r[veld].rsplit("/", 1)[1]
+        if not p.exists() or Image.open(p).size != maat:
+            fouten.append(f"{r['id']}: {veld} ontbreekt of verkeerde maat")
 print(len(rijen), "auto's,", len(fouten), "fouten", *fouten[:20], sep="\n" if fouten else " ")
 sys.exit(bool(fouten) or not rijen)
